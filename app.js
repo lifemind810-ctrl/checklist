@@ -47,6 +47,7 @@
   let syncTimer;
   let syncing = false;
   let syncAgain = false;
+  let version = 0; // 화면에서 무언가 바뀔 때마다 올라간다
 
   function setSync(state) {
     const node = $('sync');
@@ -56,6 +57,7 @@
 
   const save = () => {
     if (!user) return;
+    version++;
     store(cacheKey(), items);
     store(dirtyKey(), true);
     setSync('saving');
@@ -96,14 +98,18 @@
     }
   }
 
-  async function pull() {
+  async function fetchRemote() {
     const { data, error } = await db
       .from('todos')
       .select('id,text,category,important,due,done,position')
       .order('position');
     if (error) throw error;
-    items = data.map(fromRow);
-    synced = new Map(items.map((it, i) => [it.id, JSON.stringify(toRow(it, i))]));
+    return data.map(fromRow);
+  }
+
+  function applyRemote(list) {
+    items = list;
+    synced = new Map(list.map((it, i) => [it.id, JSON.stringify(toRow(it, i))]));
   }
 
   /* ---------- 효과음 (Web Audio로 직접 합성) ---------- */
@@ -514,13 +520,25 @@
   addEventListener('resize', moveSlider);
   // 자정이 지나면 날짜와 D-day 갱신
   // 다른 기기에서 바뀐 내용도 다시 불러온다
+  let shownDay = isoDate(new Date());
+  const quiet = () => user && !syncTimer && !syncing && !load(dirtyKey(), false) && !document.querySelector('.item .edit');
   document.addEventListener('visibilitychange', async () => {
     if (document.hidden) { if (syncTimer) flush(); return; }
     renderHeader();
-    if (user && !syncTimer && !syncing && !load(dirtyKey(), false) && !document.querySelector('.item .edit')) {
-      try { await pull(); store(cacheKey(), items); } catch (err) { console.error(err); }
+    if (shownDay !== isoDate(new Date())) { shownDay = isoDate(new Date()); render(); }
+    if (!quiet()) return;
+    const before = version;
+    try {
+      const remote = await fetchRemote();
+      // 불러오는 동안 화면에서 바뀐 게 있으면 그쪽이 더 최신이니 버린다
+      if (before !== version || !quiet()) return;
+      if (JSON.stringify(remote) === JSON.stringify(items)) return;
+      applyRemote(remote);
+      store(cacheKey(), items);
+      render();
+    } catch (err) {
+      console.error(err);
     }
-    render();
   });
   addEventListener('pagehide', () => { if (syncTimer) flush(); });
 
@@ -584,25 +602,25 @@
 
   async function enterApp(nextUser) {
     user = nextUser;
-    items = load(cacheKey(), []);
-    $('auth').hidden = true;
-    $('boot').hidden = true;
-    $('app').hidden = false;
-    render();
-    moveSlider();
-    try {
-      const unsent = load(dirtyKey(), false) ? load(cacheKey(), null) : null;
-      await pull();
+    const cached = load(cacheKey(), []);
+    const unsent = load(dirtyKey(), false);
+    let remote = null;
+    try { remote = await fetchRemote(); } catch (err) { console.error(err); }
+    if (user?.id !== nextUser.id) return; // 그사이 로그아웃했음
+
+    if (!remote) {
+      // 인터넷이 안 되면 이 기기에 남아 있는 내용으로 보여 준다
+      items = cached;
+      setSync('error');
+    } else {
+      applyRemote(remote);
+      const legacy = load(LEGACY_KEY, []);
       if (unsent) {
         // 지난번에 올리지 못한 변경(창을 바로 닫았거나 인터넷이 끊김)을 이어서 올린다
-        items = unsent;
+        items = cached;
         save();
-        render();
-        return;
-      }
-      // 이 기기에 로그인 전에 적어 둔 할 일이 있으면 처음 한 번 옮겨 담는다
-      const legacy = load(LEGACY_KEY, []);
-      if (legacy.length) {
+      } else if (legacy.length) {
+        // 이 기기에 로그인 전에 적어 둔 할 일이 있으면 처음 한 번 옮겨 담는다
         const have = new Set(items.map((i) => i.id));
         items = [...legacy.filter((i) => !have.has(i.id)), ...items];
         localStorage.removeItem(LEGACY_KEY);
@@ -611,11 +629,12 @@
         store(cacheKey(), items);
         setSync('saved');
       }
-    } catch (err) {
-      console.error(err);
-      setSync('error');
     }
+    $('auth').hidden = true;
+    $('boot').hidden = true;
+    $('app').hidden = false;
     render();
+    moveSlider();
   }
 
   function leaveApp() {
