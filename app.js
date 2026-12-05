@@ -28,6 +28,8 @@
   /* ---------- Supabase 저장 ---------- */
   // 화면은 items 배열을 바꾸고 save()만 부른다. 바뀐 항목만 골라 서버에 반영한다.
   const cacheKey = () => `todo-cache-${user.id}`;
+  // 서버에 아직 못 올린 변경이 있으면 표시해 두고, 다음에 열 때 이어서 올린다
+  const dirtyKey = () => `todo-dirty-${user.id}`;
   const toRow = (it, i) => ({
     id: it.id,
     text: it.text,
@@ -55,6 +57,7 @@
   const save = () => {
     if (!user) return;
     store(cacheKey(), items);
+    store(dirtyKey(), true);
     setSync('saving');
     clearTimeout(syncTimer);
     syncTimer = setTimeout(flush, 400);
@@ -81,6 +84,7 @@
         if (error) throw error;
         gone.forEach((id) => synced.delete(id));
       }
+      if (!syncTimer && !syncAgain) store(dirtyKey(), false);
       setSync('saved');
     } catch (err) {
       console.error(err);
@@ -513,7 +517,7 @@
   document.addEventListener('visibilitychange', async () => {
     if (document.hidden) { if (syncTimer) flush(); return; }
     renderHeader();
-    if (user && !syncTimer && !syncing && !document.querySelector('.item .edit')) {
+    if (user && !syncTimer && !syncing && !load(dirtyKey(), false) && !document.querySelector('.item .edit')) {
       try { await pull(); store(cacheKey(), items); } catch (err) { console.error(err); }
     }
     render();
@@ -587,7 +591,15 @@
     render();
     moveSlider();
     try {
+      const unsent = load(dirtyKey(), false) ? load(cacheKey(), null) : null;
       await pull();
+      if (unsent) {
+        // 지난번에 올리지 못한 변경(창을 바로 닫았거나 인터넷이 끊김)을 이어서 올린다
+        items = unsent;
+        save();
+        render();
+        return;
+      }
       // 이 기기에 로그인 전에 적어 둔 할 일이 있으면 처음 한 번 옮겨 담는다
       const legacy = load(LEGACY_KEY, []);
       if (legacy.length) {
